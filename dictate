@@ -37,6 +37,7 @@ LOCAL_MODEL = os.environ.get(
     "handy-computer/nemotron-speech-streaming-en-0.6b-gguf/nemotron-speech-streaming-en-0.6b-Q4_K_M.gguf",
 )
 KEEP_RECORDINGS = 20
+HIDETOPBAR = "hidetopbar@mathieu.bidon.ca"   # its auto-hidden top bar would hide GNOME's mic icon
 MIN_SECONDS = 0.6           # shorter than this is treated as an accidental press
 
 RUN = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "dictate"
@@ -46,6 +47,7 @@ PIDFILE = RUN / "recorder.pid"
 WAVFILE = RUN / "current.wav"
 LOCALFLAG = CONFIG / "local-only"
 VOCAB = CONFIG / "vocab.txt"          # optional: names and jargon to bias Whisper's spelling
+BARFLAG = RUN / "topbar-shown"
 HISTORY = STATE / "history.jsonl"
 RECORDINGS = STATE / "recordings"
 
@@ -80,6 +82,27 @@ def cf_keys():
     return keys["CLOUDFLARE_AI_TOKEN"], keys["CLOUDFLARE_ACCOUNT_ID"]
 
 
+# ---------- top bar: show it while recording, so GNOME's microphone icon is visible ----------
+
+def show_top_bar():
+    """If Hide Top Bar is active, switch it off until the recording ends (in the background: it takes ~0.5 s)."""
+    try:
+        info = subprocess.run(["gnome-extensions", "info", HIDETOPBAR], capture_output=True, text=True, timeout=3)
+    except Exception:
+        return
+    if "State: ACTIVE" in info.stdout:
+        BARFLAG.touch()
+        subprocess.Popen(["gnome-extensions", "disable", HIDETOPBAR], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def restore_top_bar():
+    if BARFLAG.exists():
+        BARFLAG.unlink(missing_ok=True)
+        subprocess.run(["gnome-extensions", "enable", HIDETOPBAR], timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 # ---------- recording ----------
 
 def recorder_pid():
@@ -99,6 +122,7 @@ def start():
                           "--media-role", "Communication", str(WAVFILE)],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     PIDFILE.write_text(f"{p.pid} {time.time():.3f}")
+    show_top_bar()
     log(f"recording started pid={p.pid}")
 
 
@@ -110,6 +134,7 @@ def stop_recorder():
     except (OSError, IndexError, ValueError):
         started = None
     PIDFILE.unlink(missing_ok=True)
+    restore_top_bar()
     if not pid:
         return None
     os.kill(pid, signal.SIGINT)

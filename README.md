@@ -29,7 +29,8 @@ PipeWire (recording) and ydotool (pasting), so this replaces it with about 250 l
 
 1. A GNOME custom shortcut runs `dictate toggle`.
 2. First press: `pw-record` captures 16 kHz mono from the default source. GNOME's top bar shows its
-   microphone indicator while recording.
+   microphone indicator while recording. If the Hide Top Bar extension is on, dictate switches it off until
+   you stop, so the bar (and that icon) stays visible while you speak.
 3. Second press: recording stops, ffmpeg makes a 48 kbps MP3 (~5× smaller than WAV, same transcript in
    tests), and it's sent to Cloudflare. Typical round trip: 3–5 s for 40 s of speech.
 4. The text is put on the clipboard and pasted with Shift+Insert via ydotool (the same method Handy uses), then
@@ -80,6 +81,6 @@ models, nothing else on the account.
 
 - Upload pause-separated chunks while you're still speaking, so long dictations finish faster.
 - Optional cleanup pass with a small LLM on Workers AI (paragraphs, "scratch that").
-- A top-bar icon that also shows "transcribing".
+- An indicator for the few seconds of "transcribing" after you stop.
 
 MIT licence.
