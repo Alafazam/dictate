@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+"""dictate: push-to-talk dictation for GNOME on Wayland, using Cloudflare Whisper.
+
+Press the shortcut once to start recording, again to stop. The audio is sent to
+Whisper Large v3 Turbo on Cloudflare Workers AI and the text is pasted where the
+cursor is. If the cloud fails (offline, error, timeout), the same audio goes
+through a local model via Handy's CLI instead, so a dictation is never lost.
+
+Standard library only. Needs: pw-record, ffmpeg, wl-copy/wl-paste, ydotool (+ ydotoold).
+
+  dictate toggle        start, or stop and paste (bind this to a key)
+  dictate cancel        stop and throw the recording away
+  dictate status        recording / idle, current mode
+  dictate local on|off  on: never send audio to the cloud
+  dictate last [N]      print the last N transcripts
+  dictate file F.wav    transcribe a file and print the text (no paste)
+"""
+
+import base64
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import wave
+from pathlib import Path
+
+MODEL = "@cf/openai/whisper-large-v3-turbo"
+CLOUD_TIMEOUT = 30          # seconds; then fall back to local
+LOCAL_MODEL = os.environ.get(
+    "DICTATE_LOCAL_MODEL",
+    "handy-computer/nemotron-speech-streaming-en-0.6b-gguf/nemotron-speech-streaming-en-0.6b-Q4_K_M.gguf",
+)
+KEEP_RECORDINGS = 20
+MIN_SECONDS = 0.6           # shorter than this is treated as an accidental press
+
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "dictate"
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "dictate"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "dictate"
+PIDFILE = RUN / "recorder.pid"
+WAVFILE = RUN / "current.wav"
+LOCALFLAG = CONFIG / "local-only"
+VOCAB = CONFIG / "vocab.txt"          # optional: names and jargon to bias Whisper's spelling
+HISTORY = STATE / "history.jsonl"
+RECORDINGS = STATE / "recordings"
+
+
+def notify(msg, urgent=False):
+    try:
+        subprocess.run(["notify-send", "-a", "dictate", "-u", "critical" if urgent else "low",
+                        "-t", "4000", "Dictation", msg], timeout=3)
+    except Exception:
+        pass
+
+
+def log(msg):
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "dictate.log", "a") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+
+
+# ---------- keys: environment first, else the export lines in ~/.zshrc ----------
+# (A GNOME shortcut doesn't run through zsh, so the variables aren't in our environment.)
+
+def cf_keys():
+    keys = {k: os.environ.get(k, "") for k in ("CLOUDFLARE_AI_TOKEN", "CLOUDFLARE_ACCOUNT_ID")}
+    if not all(keys.values()):
+        try:
+            for line in (Path.home() / ".zshrc").read_text().splitlines():
+                m = re.match(r"\s*export\s+(CLOUDFLARE_AI_TOKEN|CLOUDFLARE_ACCOUNT_ID)=['\"]?([^'\"\s]+)", line)
+                if m and not keys[m.group(1)]:
+                    keys[m.group(1)] = m.group(2)
+        except OSError:
+            pass
+    return keys["CLOUDFLARE_AI_TOKEN"], keys["CLOUDFLARE_ACCOUNT_ID"]
+
+
+# ---------- recording ----------
+
+def recorder_pid():
+    try:
+        pid = int(PIDFILE.read_text().split()[0])
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def start():
+    RUN.mkdir(parents=True, exist_ok=True)
+    WAVFILE.unlink(missing_ok=True)
+    # Default source = the noise-suppressed mic (linux-setup's PipeWire config). 16 kHz mono is what Whisper uses.
+    p = subprocess.Popen(["pw-record", "--rate", "16000", "--channels", "1", "--format", "s16",
+                          "--media-role", "Communication", str(WAVFILE)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    PIDFILE.write_text(f"{p.pid} {time.time():.3f}")
+    log(f"recording started pid={p.pid}")
+
+
+def stop_recorder():
+    """Stop pw-record cleanly (SIGINT finalises the WAV header) and move the WAV aside."""
+    pid = recorder_pid()
+    try:
+        started = float(PIDFILE.read_text().split()[1])
+    except (OSError, IndexError, ValueError):
+        started = None
+    PIDFILE.unlink(missing_ok=True)
+    if not pid:
+        return None
+    os.kill(pid, signal.SIGINT)
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+            time.sleep(0.05)
+        except OSError:
+            break
+    if not WAVFILE.exists():
+        return None
+    RECORDINGS.mkdir(parents=True, exist_ok=True)
+    dst = RECORDINGS / time.strftime("dictate-%Y%m%d-%H%M%S.wav")
+    shutil.move(str(WAVFILE), dst)   # /run is tmpfs: rename across filesystems fails
+    if started:
+        # Watch for audio lost at the start (seen twice under heavy CPU load): wall time vs recorded time.
+        wall, got = time.time() - started, duration(dst)
+        log(f"recorded {got:.2f}s of {wall:.2f}s wall" + ("  <-- AUDIO LOST" if wall - got > 0.5 else ""))
+    for old in sorted(RECORDINGS.glob("dictate-*.wav"))[:-KEEP_RECORDINGS]:
+        old.unlink(missing_ok=True)
+    return dst
+
+
+def duration(wav):
+    try:
+        with wave.open(str(wav)) as w:
+            return w.getnframes() / w.getframerate()
+    except (wave.Error, OSError, ZeroDivisionError):
+        return 0.0
+
+
+# ---------- transcription ----------
+
+def transcribe_cloud(wav):
+    token, account = cf_keys()
+    if not (token and account):
+        raise RuntimeError("Cloudflare keys missing (CLOUDFLARE_AI_TOKEN / CLOUDFLARE_ACCOUNT_ID)")
+    # MP3 at 48 kbps: ~5x smaller than WAV, same transcript in tests.
+    mp3 = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(wav), "-ac", "1",
+                          "-c:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", "-"],
+                         capture_output=True, check=True, timeout=30).stdout
+    body = {"audio": base64.b64encode(mp3).decode(), "language": "en", "vad_filter": True}
+    if VOCAB.exists():
+        body["initial_prompt"] = VOCAB.read_text().strip()[:800]
+    req = urllib.request.Request(
+        f"https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{MODEL}",
+        data=json.dumps(body).encode(), method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=CLOUD_TIMEOUT) as r:
+            d = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Cloudflare HTTP {e.code}: {e.read()[:200]!r}") from None
+    if not d.get("success"):
+        raise RuntimeError(f"Cloudflare error: {d.get('errors')}")
+    return (d.get("result") or {}).get("text", "").strip()
+
+
+def transcribe_local(wav):
+    out = subprocess.run(["handy", "--transcribe-file", str(wav), "--model", LOCAL_MODEL, "--json"],
+                         capture_output=True, text=True, timeout=300)
+    line = next((l for l in reversed(out.stdout.splitlines()) if l.startswith("{")), None)
+    if not line:
+        raise RuntimeError(f"local model failed: {out.stderr.strip()[-200:]}")
+    return json.loads(line).get("text", "").strip()
+
+
+def transcribe(wav):
+    """Returns (text, engine, seconds)."""
+    t0 = time.monotonic()
+    if not LOCALFLAG.exists():
+        try:
+            return transcribe_cloud(wav), "cloudflare", time.monotonic() - t0
+        except Exception as e:
+            log(f"cloud failed, using local: {e}")
+            notify("Cloud transcription failed, using the local model")
+    t0 = time.monotonic()
+    return transcribe_local(wav), "local", time.monotonic() - t0
+
+
+# ---------- paste (same method Handy uses: clipboard + Shift+Insert via ydotool) ----------
+
+def paste(text):
+    try:
+        old = subprocess.run(["wl-paste", "-n", "-t", "text"], capture_output=True, timeout=2)
+        saved = old.stdout if old.returncode == 0 else None
+    except Exception:
+        saved = None
+    subprocess.run(["wl-copy", "--", text], check=True, timeout=3)
+    time.sleep(0.06)
+    subprocess.run(["ydotool", "key", "42:1", "110:1", "110:0", "42:0"], check=True, timeout=3,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.15)
+    # Put back whatever was on the clipboard before, so dictation doesn't clobber it.
+    if saved is not None:
+        subprocess.run(["wl-copy"], input=saved, timeout=3)
+    else:
+        subprocess.run(["wl-copy", "--clear"], timeout=3)
+
+
+# ---------- commands ----------
+
+def stop_and_paste():
+    wav = stop_recorder()
+    if not wav:
+        notify("Nothing was recorded", urgent=True)
+        return
+    secs = duration(wav)
+    if secs < MIN_SECONDS:
+        log(f"ignored {secs:.1f}s recording")
+        return
+    try:
+        text, engine, took = transcribe(wav)
+    except Exception as e:
+        log(f"transcription failed: {e}")
+        notify(f"Transcription failed. Audio kept: {wav}", urgent=True)
+        return
+    entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "audio_s": round(secs, 1), "engine": engine,
+             "took_s": round(took, 1), "file": wav.name, "text": text}
+    with open(HISTORY, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+    log(f"{engine} {secs:.1f}s audio -> {took:.1f}s, {len(text.split())} words")
+    if text:
+        paste(text + " ")
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "toggle"
+    if cmd == "toggle":
+        stop_and_paste() if recorder_pid() else start()
+    elif cmd == "start":
+        recorder_pid() or start()
+    elif cmd == "stop":
+        stop_and_paste()
+    elif cmd == "cancel":
+        wav = stop_recorder()
+        if wav:
+            wav.unlink(missing_ok=True)
+        log("cancelled")
+    elif cmd == "status":
+        mode = "local only" if LOCALFLAG.exists() else "cloud (Cloudflare Whisper), local fallback"
+        print(("recording" if recorder_pid() else "idle") + f"; mode: {mode}")
+    elif cmd == "local":
+        CONFIG.mkdir(parents=True, exist_ok=True)
+        on = len(argv) > 2 and argv[2] == "on"
+        LOCALFLAG.touch() if on else LOCALFLAG.unlink(missing_ok=True)
+        print("local only: audio stays on this laptop" if on else "cloud mode: Cloudflare Whisper, local fallback")
+    elif cmd == "last":
+        n = int(argv[2]) if len(argv) > 2 else 1
+        lines = HISTORY.read_text().splitlines()[-n:] if HISTORY.exists() else []
+        for l in lines:
+            e = json.loads(l)
+            print(f"[{e['time']} {e['engine']} {e['audio_s']}s->{e['took_s']}s] {e['text']}")
+    elif cmd == "file" and len(argv) > 2:
+        text, engine, took = transcribe(Path(argv[2]))
+        print(f"[{engine}, {took:.1f}s] {text}")
+    else:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

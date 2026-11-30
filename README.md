@@ -1,0 +1,85 @@
+# dictate
+
+Push-to-talk dictation for GNOME on Wayland. Press a key, speak, press it again: the text is pasted where
+your cursor is. Speech goes to **Whisper Large v3 Turbo on Cloudflare Workers AI** (about 210 free minutes a
+day). If the cloud fails, the same audio is transcribed locally instead, so nothing is lost.
+
+One Python file, standard library only.
+
+## Why
+
+I used [Handy](https://github.com/cjpais/Handy), a great local dictation app, on a 2012 laptop (i7-3632QM,
+no AVX2, no usable GPU). The best local model it could run (NVIDIA Nemotron 0.6B, streaming) kept up only
+just, and on the laptop's noisy built-in mic it dropped whole sentences. On the same 39 s recording of a
+read-aloud passage:
+
+| Engine | Words captured (of ~130) | Word error rate |
+|---|---|---|
+| Nemotron 0.6B, local (Handy) | 39 | 71% |
+| Whisper Large v3 Turbo, Cloudflare | 131 | 35% |
+
+The rest of the error rate is the microphone (speech only ~18 dB above fan noise, even after noise
+suppression). A clip-on mic is the next fix.
+
+Handy's maintainer keeps it local-only on purpose, and running Handy plus a cloud hook would still burn the CPU
+on a local transcript nobody uses. Everything else Handy did here was already handled by GNOME (the shortcut),
+PipeWire (recording) and ydotool (pasting), so this replaces it with about 250 lines.
+
+## How it works
+
+1. A GNOME custom shortcut runs `dictate toggle`.
+2. First press: `pw-record` captures 16 kHz mono from the default source. GNOME's top bar shows its
+   microphone indicator while recording.
+3. Second press: recording stops, ffmpeg makes a 48 kbps MP3 (~5× smaller than WAV, same transcript in
+   tests), and it's sent to Cloudflare. Typical round trip: 3–5 s for 40 s of speech.
+4. The text is put on the clipboard and pasted with Shift+Insert via ydotool (the same method Handy uses), then
+   your previous clipboard is put back.
+5. Every transcript goes to `~/.local/state/dictate/history.jsonl`; the last 20 recordings are kept.
+
+**Fallback:** if Cloudflare errors, times out (30 s) or you're offline, the audio goes through a local model with
+Handy's CLI (`handy --transcribe-file`). Handy stays installed but no longer runs in the background.
+
+## Install
+
+Needs: `pw-record` (PipeWire), `ffmpeg`, `wl-clipboard`, `ydotool` with `ydotoold` running, `notify-send`.
+Optional: Handy with a model, for the offline fallback.
+
+1. Create a Cloudflare API token from the **Workers AI** template (My Profile → API Tokens) and save it plus
+   your account ID (in the dashboard URL) as exports in `~/.zshrc`:
+   ```bash
+   read "t?Paste Cloudflare API token: " && echo "export CLOUDFLARE_AI_TOKEN=$t" >> ~/.zshrc && source ~/.zshrc && echo "Saved"
+   ```
+   ```bash
+   read "a?Paste Cloudflare account ID: " && echo "export CLOUDFLARE_ACCOUNT_ID=$a" >> ~/.zshrc && source ~/.zshrc && echo "Saved"
+   ```
+   dictate reads them from the environment, or from those `export` lines when GNOME starts it without your shell.
+2. Run `./install.sh` (Ctrl+Space; another key: `DICTATE_HOTKEY='<Super><Alt>d' ./install.sh`).
+   `./install.sh --uninstall` puts the shortcut back on Handy.
+
+## Use
+
+```
+dictate toggle        start, or stop and paste (what the shortcut runs)
+dictate cancel        stop and throw the recording away
+dictate status        recording / idle, current mode
+dictate local on|off  on: never send audio to the cloud
+dictate last [N]      print the last N transcripts
+dictate file F.wav    transcribe a file and print the text (no paste)
+```
+
+Names and jargon Whisper keeps misspelling: put them in `~/.config/dictate/vocab.txt` (sent as Whisper's
+`initial_prompt`).
+
+## Privacy
+
+In cloud mode your audio goes to Cloudflare (its model pages list zero data retention for Whisper).
+`dictate local on` keeps everything on the laptop. The API token in the install step can only run Workers AI
+models, nothing else on the account.
+
+## Ideas
+
+- Upload pause-separated chunks while you're still speaking, so long dictations finish faster.
+- Optional cleanup pass with a small LLM on Workers AI (paragraphs, "scratch that").
+- A top-bar icon that also shows "transcribing".
+
+MIT licence.
