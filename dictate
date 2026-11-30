@@ -6,7 +6,8 @@ Whisper Large v3 Turbo on Cloudflare Workers AI and the text is pasted where the
 cursor is. If the cloud fails (offline, error, timeout), the same audio goes
 through a local model via Handy's CLI instead, so a dictation is never lost.
 
-Standard library only. Needs: pw-record, ffmpeg, wl-copy/wl-paste, ydotool (+ ydotoold).
+Standard library only, plus PyGObject/GTK 3 for the recording bubble (optional).
+Needs: pw-record, ffmpeg, wl-copy/wl-paste, ydotool (+ ydotoold).
 
   dictate toggle        start, or stop and paste (bind this to a key)
   dictate cancel        stop and throw the recording away
@@ -37,7 +38,6 @@ LOCAL_MODEL = os.environ.get(
     "handy-computer/nemotron-speech-streaming-en-0.6b-gguf/nemotron-speech-streaming-en-0.6b-Q4_K_M.gguf",
 )
 KEEP_RECORDINGS = 20
-HIDETOPBAR = "hidetopbar@mathieu.bidon.ca"   # its auto-hidden top bar would hide GNOME's mic icon
 MIN_SECONDS = 0.6           # shorter than this is treated as an accidental press
 
 RUN = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "dictate"
@@ -47,7 +47,7 @@ PIDFILE = RUN / "recorder.pid"
 WAVFILE = RUN / "current.wav"
 LOCALFLAG = CONFIG / "local-only"
 VOCAB = CONFIG / "vocab.txt"          # optional: names and jargon to bias Whisper's spelling
-BARFLAG = RUN / "topbar-shown"
+BUBBLEPID = RUN / "bubble.pid"
 HISTORY = STATE / "history.jsonl"
 RECORDINGS = STATE / "recordings"
 
@@ -82,25 +82,124 @@ def cf_keys():
     return keys["CLOUDFLARE_AI_TOKEN"], keys["CLOUDFLARE_ACCOUNT_ID"]
 
 
-# ---------- top bar: show it while recording, so GNOME's microphone icon is visible ----------
+# ---------- the bubble: a small "recording" pill at the bottom of the screen ----------
+# GNOME on Wayland doesn't let apps place or float their own windows, so the bubble runs under XWayland,
+# where a popup (override-redirect) window can sit at the bottom centre, stay on top and never take focus.
 
-def show_top_bar():
-    """If Hide Top Bar is active, switch it off until the recording ends (in the background: it takes ~0.5 s)."""
+def show_bubble():
     try:
-        info = subprocess.run(["gnome-extensions", "info", HIDETOPBAR], capture_output=True, text=True, timeout=3)
-    except Exception:
-        return
-    if "State: ACTIVE" in info.stdout:
-        BARFLAG.touch()
-        subprocess.Popen(["gnome-extensions", "disable", HIDETOPBAR], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+        STATE.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, GDK_BACKEND="x11")
+        p = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "bubble"], env=env,
+                             stdout=subprocess.DEVNULL, stderr=open(STATE / "bubble.log", "a"),
+                             start_new_session=True)
+        BUBBLEPID.write_text(str(p.pid))
+    except Exception as e:
+        log(f"bubble failed to start: {e}")
 
 
-def restore_top_bar():
-    if BARFLAG.exists():
-        BARFLAG.unlink(missing_ok=True)
-        subprocess.run(["gnome-extensions", "enable", HIDETOPBAR], timeout=5,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def bubble_signal(sig):
+    try:
+        os.kill(int(BUBBLEPID.read_text()), sig)
+    except (OSError, ValueError):
+        pass
+    if sig == signal.SIGTERM:
+        BUBBLEPID.unlink(missing_ok=True)
+
+
+def run_bubble():
+    """A pill with a red dot, a level meter made of block characters and a timer. Plain GTK labels + CSS,
+    so it needs nothing beyond PyGObject (no cairo bindings)."""
+    import array
+    import math
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib, Gtk, Gdk
+
+    css = b"""
+    window { background-color: transparent; }
+    .pill { background-color: rgba(20, 20, 26, 0.90); border-radius: 17px; padding: 5px 14px; }
+    .dot { color: #ef4444; font-size: 13px; }
+    .dot.dim { color: rgba(239, 68, 68, 0.45); }
+    .meter { color: #f4f4f5; font-family: monospace; font-size: 13px; }
+    .time, .busy { color: #f4f4f5; font-family: monospace; font-size: 12px; font-weight: bold; }
+    """
+    prov = Gtk.CssProvider()
+    prov.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    win = Gtk.Window(type=Gtk.WindowType.POPUP)   # override-redirect: no focus, no taskbar, exact position
+    visual = win.get_screen().get_rgba_visual()
+    if visual:
+        win.set_visual(visual)
+    win.set_app_paintable(True)
+    pill = Gtk.Box(spacing=8)
+    pill.get_style_context().add_class("pill")
+    dot, meter, clock, busy = Gtk.Label(label="●"), Gtk.Label(), Gtk.Label(label="0:00"), Gtk.Label(label="Transcribing")
+    for w, c in ((dot, "dot"), (meter, "meter"), (clock, "time"), (busy, "busy")):
+        w.get_style_context().add_class(c)
+        pill.pack_start(w, False, False, 0)
+    win.add(pill)
+
+    BLOCKS = "▁▂▃▄▅▆▇█"
+    st = {"levels": [0.0] * 8, "t0": time.monotonic(), "busy": False, "tick": 0}
+
+    def place():
+        mon = Gdk.Display.get_default().get_primary_monitor() or Gdk.Display.get_default().get_monitor(0)
+        g = mon.get_geometry()
+        w, h = win.get_size()
+        win.move(g.x + (g.width - w) // 2, g.y + g.height - h - 72)
+
+    def level():
+        # Loudness of the last 0.1 s that pw-record wrote, mapped to 0..1.
+        try:
+            with open(WAVFILE, "rb") as f:
+                size = f.seek(0, 2)
+                n = min(3200, size - 44) // 2 * 2
+                if n <= 0:
+                    return 0.0
+                f.seek(size - n)
+                s = array.array("h", f.read(n))
+            db = 20 * math.log10((sum(x * x for x in s) / len(s)) ** 0.5 / 32768 + 1e-9)
+            return max(0.0, min(1.0, (db + 50) / 35))
+        except OSError:
+            return 0.0
+
+    def tick():
+        st["tick"] += 1
+        if st["busy"]:
+            n = st["tick"] // 5 % 4
+            busy.set_text("Transcribing" + "." * n + " " * (3 - n))
+        else:
+            st["levels"] = st["levels"][1:] + [level()]
+            meter.set_text("".join(BLOCKS[min(7, int(v * 8))] for v in st["levels"]))
+            secs = int(time.monotonic() - st["t0"])
+            clock.set_text(f"{secs // 60}:{secs % 60:02d}")
+            ctx = dot.get_style_context()
+            (ctx.add_class if st["tick"] // 8 % 2 else ctx.remove_class)("dim")
+        return True
+
+    def to_busy(*_):
+        st["busy"] = True
+        meter.hide()
+        clock.hide()
+        busy.show()
+        GLib.idle_add(place)
+        return True
+
+    try:
+        from gi.repository import GLibUnix
+        on_signal = GLibUnix.signal_add
+    except ImportError:
+        on_signal = GLib.unix_signal_add
+    on_signal(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, to_busy)
+    on_signal(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_: Gtk.main_quit() or True)
+    GLib.timeout_add(60, tick)
+    GLib.timeout_add_seconds(600, lambda *_: Gtk.main_quit())   # safety: never linger more than 10 min
+    win.show_all()
+    busy.hide()
+    place()
+    Gtk.main()
 
 
 # ---------- recording ----------
@@ -122,7 +221,7 @@ def start():
                           "--media-role", "Communication", str(WAVFILE)],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     PIDFILE.write_text(f"{p.pid} {time.time():.3f}")
-    show_top_bar()
+    show_bubble()
     log(f"recording started pid={p.pid}")
 
 
@@ -134,7 +233,6 @@ def stop_recorder():
     except (OSError, IndexError, ValueError):
         started = None
     PIDFILE.unlink(missing_ok=True)
-    restore_top_bar()
     if not pid:
         return None
     os.kill(pid, signal.SIGINT)
@@ -239,6 +337,14 @@ def paste(text):
 
 def stop_and_paste():
     wav = stop_recorder()
+    bubble_signal(signal.SIGUSR1)
+    try:
+        _stop_and_paste(wav)
+    finally:
+        bubble_signal(signal.SIGTERM)
+
+
+def _stop_and_paste(wav):
     if not wav:
         notify("Nothing was recorded", urgent=True)
         return
@@ -271,6 +377,7 @@ def main(argv):
         stop_and_paste()
     elif cmd == "cancel":
         wav = stop_recorder()
+        bubble_signal(signal.SIGTERM)
         if wav:
             wav.unlink(missing_ok=True)
         log("cancelled")
@@ -288,6 +395,8 @@ def main(argv):
         for l in lines:
             e = json.loads(l)
             print(f"[{e['time']} {e['engine']} {e['audio_s']}s->{e['took_s']}s] {e['text']}")
+    elif cmd == "bubble":
+        run_bubble()
     elif cmd == "file" and len(argv) > 2:
         text, engine, took = transcribe(Path(argv[2]))
         print(f"[{engine}, {took:.1f}s] {text}")

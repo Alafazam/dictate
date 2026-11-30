@@ -29,8 +29,9 @@ PipeWire (recording) and ydotool (pasting), so this replaces it with about 250 l
 
 1. A GNOME custom shortcut runs `dictate toggle`.
 2. First press: `pw-record` captures 16 kHz mono from the default source. GNOME's top bar shows its
-   microphone indicator while recording. If the Hide Top Bar extension is on, dictate switches it off until
-   you stop, so the bar (and that icon) stays visible while you speak.
+   A small bubble appears at the bottom centre: red dot, live level meter, timer; after you stop it shows
+   "Transcribing…" until the text is pasted. GNOME on Wayland doesn't let apps place floating windows, so the
+   bubble runs under XWayland as a popup window: it stays on top and never takes keyboard focus.
 3. Second press: recording stops, ffmpeg makes a 48 kbps MP3 (~5× smaller than WAV, same transcript in
    tests), and it's sent to Cloudflare. Typical round trip: 3–5 s for 40 s of speech.
 4. The text is put on the clipboard and pasted with Shift+Insert via ydotool (the same method Handy uses), then
@@ -42,7 +43,8 @@ Handy's CLI (`handy --transcribe-file`). Handy stays installed but no longer run
 
 ## Install
 
-Needs: `pw-record` (PipeWire), `ffmpeg`, `wl-clipboard`, `ydotool` with `ydotoold` running, `notify-send`.
+Needs: `pw-record` (PipeWire), `ffmpeg`, `wl-clipboard`, `ydotool` with `ydotoold` running, `notify-send`,
+and PyGObject with GTK 3 for the bubble (preinstalled on Ubuntu; dictate works without it, just no bubble).
 Optional: Handy with a model, for the offline fallback.
 
 1. Create a Cloudflare API token from the **Workers AI** template (My Profile → API Tokens) and save it plus
@@ -81,6 +83,5 @@ models, nothing else on the account.
 
 - Upload pause-separated chunks while you're still speaking, so long dictations finish faster.
 - Optional cleanup pass with a small LLM on Workers AI (paragraphs, "scratch that").
-- An indicator for the few seconds of "transcribing" after you stop.
 
 MIT licence.
