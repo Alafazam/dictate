@@ -13,6 +13,8 @@ Needs: pw-record, ffmpeg, wl-copy/wl-paste, ydotool (+ ydotoold).
   dictate cancel        stop and throw the recording away
   dictate status        recording / idle, current mode
   dictate local on|off  on: never send audio to the cloud
+  dictate position P    where the bubble sits: bottom, top, bottom-left, bottom-right, top-left, top-right
+  dictate lang L        en (default), auto (detect; for mixed Hindi and English) or hi
   dictate last [N]      print the last N transcripts
   dictate file F.wav    transcribe a file and print the text (no paste)
 """
@@ -48,6 +50,7 @@ WAVFILE = RUN / "current.wav"
 LOCALFLAG = CONFIG / "local-only"
 VOCAB = CONFIG / "vocab.txt"          # optional: names and jargon to bias Whisper's spelling
 BUBBLEPID = RUN / "bubble.pid"
+SETTINGS = CONFIG / "settings.json"  # position, lang (see `dictate position` / `dictate lang`)
 HISTORY = STATE / "history.jsonl"
 RECORDINGS = STATE / "recordings"
 
@@ -64,6 +67,27 @@ def log(msg):
     STATE.mkdir(parents=True, exist_ok=True)
     with open(STATE / "dictate.log", "a") as f:
         f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+
+
+POSITIONS = ("bottom", "top", "bottom-left", "bottom-right", "top-left", "top-right")
+LANGS = ("en", "auto", "hi")
+
+
+def setting(key, default):
+    try:
+        return json.loads(SETTINGS.read_text()).get(key, default)
+    except (OSError, ValueError):
+        return default
+
+
+def set_setting(key, value):
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    try:
+        d = json.loads(SETTINGS.read_text())
+    except (OSError, ValueError):
+        d = {}
+    d[key] = value
+    SETTINGS.write_text(json.dumps(d, indent=2) + "\n")
 
 
 # ---------- keys: environment first, else the export lines in ~/.zshrc ----------
@@ -144,11 +168,15 @@ def run_bubble():
     BLOCKS = "▁▂▃▄▅▆▇█"
     st = {"levels": [0.0] * 8, "t0": time.monotonic(), "busy": False, "tick": 0}
 
+    pos = setting("position", "bottom")
+
     def place():
         mon = Gdk.Display.get_default().get_primary_monitor() or Gdk.Display.get_default().get_monitor(0)
         g = mon.get_geometry()
         w, h = win.get_size()
-        win.move(g.x + (g.width - w) // 2, g.y + g.height - h - 72)
+        x = {"left": g.x + 24, "right": g.x + g.width - w - 24}.get(pos.partition("-")[2], g.x + (g.width - w) // 2)
+        y = g.y + 48 if pos.startswith("top") else g.y + g.height - h - 72
+        win.move(x, y)
 
     def level():
         # Loudness of the last 0.1 s that pw-record wrote, mapped to 0..1.
@@ -274,7 +302,10 @@ def transcribe_cloud(wav):
     mp3 = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(wav), "-ac", "1",
                           "-c:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", "-"],
                          capture_output=True, check=True, timeout=30).stdout
-    body = {"audio": base64.b64encode(mp3).decode(), "language": "en", "vad_filter": True}
+    body = {"audio": base64.b64encode(mp3).decode(), "vad_filter": True}
+    lang = setting("lang", "en")
+    if lang != "auto":          # auto: Whisper detects it (for mixed Hindi and English)
+        body["language"] = lang
     if VOCAB.exists():
         body["initial_prompt"] = VOCAB.read_text().strip()[:800]
     req = urllib.request.Request(
@@ -383,7 +414,8 @@ def main(argv):
         log("cancelled")
     elif cmd == "status":
         mode = "local only" if LOCALFLAG.exists() else "cloud (Cloudflare Whisper), local fallback"
-        print(("recording" if recorder_pid() else "idle") + f"; mode: {mode}")
+        print(("recording" if recorder_pid() else "idle") + f"; mode: {mode}; language: {setting('lang', 'en')}; "
+              f"bubble: {setting('position', 'bottom')}")
     elif cmd == "local":
         CONFIG.mkdir(parents=True, exist_ok=True)
         on = len(argv) > 2 and argv[2] == "on"
@@ -395,6 +427,14 @@ def main(argv):
         for l in lines:
             e = json.loads(l)
             print(f"[{e['time']} {e['engine']} {e['audio_s']}s->{e['took_s']}s] {e['text']}")
+    elif cmd == "position":
+        if len(argv) > 2 and argv[2] in POSITIONS:
+            set_setting("position", argv[2])
+        print("bubble position:", setting("position", "bottom"), "  (choices: " + ", ".join(POSITIONS) + ")")
+    elif cmd == "lang":
+        if len(argv) > 2 and argv[2] in LANGS:
+            set_setting("lang", argv[2])
+        print("language:", setting("lang", "en"), "  (en = English only, auto = detect, e.g. mixed Hindi/English; hi = Hindi)")
     elif cmd == "bubble":
         run_bubble()
     elif cmd == "file" and len(argv) > 2:

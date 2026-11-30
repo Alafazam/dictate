@@ -66,6 +66,8 @@ dictate toggle        start, or stop and paste (what the shortcut runs)
 dictate cancel        stop and throw the recording away
 dictate status        recording / idle, current mode
 dictate local on|off  on: never send audio to the cloud
+dictate position P    bubble at bottom (default), top, bottom-left, bottom-right, top-left or top-right
+dictate lang L        en (default), auto (Whisper detects; for mixed Hindi and English) or hi
 dictate last [N]      print the last N transcripts
 dictate file F.wav    transcribe a file and print the text (no paste)
 ```
