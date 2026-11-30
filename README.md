@@ -1,8 +1,8 @@
 # dictate
 
 Push-to-talk dictation for GNOME on Wayland. Press a key, speak, press it again: the text is pasted where
-your cursor is. Speech goes to **Whisper Large v3 Turbo on Cloudflare Workers AI** (about 210 free minutes a
-day). If the cloud fails, the same audio is transcribed locally instead, so nothing is lost.
+your cursor is. By default speech goes to **Whisper Large v3 Turbo on Cloudflare Workers AI** (about 210 free minutes a
+day); ElevenLabs Scribe and Soniox are optional engines for mixed Hindi + English. If the cloud fails, the same audio is transcribed locally instead, so nothing is lost.
 
 One Python file, standard library only.
 
@@ -67,10 +67,27 @@ dictate cancel        stop and throw the recording away
 dictate status        recording / idle, current mode
 dictate local on|off  on: never send audio to the cloud
 dictate position P    bubble at bottom (default), top, bottom-left, bottom-right, top-left or top-right
-dictate lang L        en (default), auto (Whisper detects; for mixed Hindi and English) or hi
+dictate engine E      cloudflare (default), elevenlabs, soniox or local
+dictate lang L        en (default), hi, mixed (Hindi + English as spoken) or auto
 dictate last [N]      print the last N transcripts
 dictate file F.wav    transcribe a file and print the text (no paste)
 ```
+
+### Engines
+
+| Engine | Model | Cost | Notes |
+|---|---|---|---|
+| `cloudflare` (default) | Whisper Large v3 Turbo on Workers AI | free, ~210 min/day | Best for English. With mixed Hindi + English it *translates* the Hindi into English, even with `lang hi`. |
+| `elevenlabs` | Scribe v1 | your ElevenLabs plan's credits | Keeps mixed speech as spoken: Hindi in Devanagari, English in Latin, switching mid-sentence. Needs a key with Speech to Text permission in `ELEVENLABS_API_KEY`. |
+| `soniox` | stt-async-v6 | $0.10/hour | Built for mixed languages within a sentence (`lang mixed` sends hints en + hi). Needs `SONIOX_API_KEY`. |
+| `local` | Nemotron 0.6B via Handy's CLI | free, offline | Slow on old CPUs, English only. |
+
+If the chosen engine fails (missing key, error, timeout), dictate tries Cloudflare, then local, and tells you with a
+notification. `dictate local on` forces local regardless of the engine.
+
+Mixed Hindi + English test (same 11 s clip): Whisper turned the Hindi into English guesses; Deepgram Nova-3 on Workers AI
+ignored its multilingual setting; ElevenLabs Scribe v1 gave "…हमने बीच में Hindi switch कर रहा हूँ और बाद में मैं English
+switch कर रहा हूँ। Let us see how it does it." (Scribe v2 decided it was all English.)
 
 Names and jargon Whisper keeps misspelling: put them in `~/.config/dictate/vocab.txt` (sent as Whisper's
 `initial_prompt`).
