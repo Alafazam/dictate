@@ -14,7 +14,8 @@ Needs: pw-record, ffmpeg, wl-copy/wl-paste, ydotool (+ ydotoold).
   dictate status        recording / idle, current mode
   dictate local on|off  on: never send audio to the cloud
   dictate position P    where the bubble sits: bottom, top, bottom-left, bottom-right, top-left, top-right
-  dictate lang L        en (default), auto (detect; for mixed Hindi and English) or hi
+  dictate lang L        en (default, Cloudflare Whisper), mixed (Hindi + English as spoken, ElevenLabs Scribe),
+                        auto (Whisper detects) or hi
   dictate last [N]      print the last N transcripts
   dictate file F.wav    transcribe a file and print the text (no paste)
 """
@@ -70,7 +71,7 @@ def log(msg):
 
 
 POSITIONS = ("bottom", "top", "bottom-left", "bottom-right", "top-left", "top-right")
-LANGS = ("en", "auto", "hi")
+LANGS = ("en", "mixed", "auto", "hi")
 
 
 def setting(key, default):
@@ -93,17 +94,21 @@ def set_setting(key, value):
 # ---------- keys: environment first, else the export lines in ~/.zshrc ----------
 # (A GNOME shortcut doesn't run through zsh, so the variables aren't in our environment.)
 
+def env_key(name):
+    if os.environ.get(name):
+        return os.environ[name]
+    try:
+        for line in (Path.home() / ".zshrc").read_text().splitlines():
+            m = re.match(rf"\s*export\s+{name}=['\"]?([^'\"\s]+)", line)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return ""
+
+
 def cf_keys():
-    keys = {k: os.environ.get(k, "") for k in ("CLOUDFLARE_AI_TOKEN", "CLOUDFLARE_ACCOUNT_ID")}
-    if not all(keys.values()):
-        try:
-            for line in (Path.home() / ".zshrc").read_text().splitlines():
-                m = re.match(r"\s*export\s+(CLOUDFLARE_AI_TOKEN|CLOUDFLARE_ACCOUNT_ID)=['\"]?([^'\"\s]+)", line)
-                if m and not keys[m.group(1)]:
-                    keys[m.group(1)] = m.group(2)
-        except OSError:
-            pass
-    return keys["CLOUDFLARE_AI_TOKEN"], keys["CLOUDFLARE_ACCOUNT_ID"]
+    return env_key("CLOUDFLARE_AI_TOKEN"), env_key("CLOUDFLARE_ACCOUNT_ID")
 
 
 # ---------- the bubble: a small "recording" pill at the bottom of the screen ----------
@@ -294,17 +299,44 @@ def duration(wav):
 
 # ---------- transcription ----------
 
+def to_mp3(wav):
+    # MP3 at 48 kbps: ~5x smaller than WAV, same transcript in tests.
+    return subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(wav), "-ac", "1",
+                           "-c:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", "-"],
+                          capture_output=True, check=True, timeout=30).stdout
+
+
+def transcribe_elevenlabs(wav):
+    """ElevenLabs Scribe v1: the one model tested that keeps mixed Hindi + English as spoken
+    (Hindi in Devanagari, English in Latin). Uses the ElevenLabs plan's credits, so only in `lang mixed`."""
+    key = env_key("ELEVENLABS_API_KEY")
+    if not key:
+        raise RuntimeError("ELEVENLABS_API_KEY missing")
+    boundary = f"dictate{int(time.time() * 1000)}"
+    parts = []
+    for name, value in (("model_id", "scribe_v1"), ("tag_audio_events", "false")):
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode())
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.mp3"\r\n'
+                 f"Content-Type: audio/mpeg\r\n\r\n".encode() + to_mp3(wav) + b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode())
+    req = urllib.request.Request(
+        "https://api.elevenlabs.io/v1/speech-to-text", data=b"".join(parts), method="POST",
+        headers={"xi-api-key": key, "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    try:
+        with urllib.request.urlopen(req, timeout=CLOUD_TIMEOUT) as r:
+            d = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"ElevenLabs HTTP {e.code}: {e.read()[:200]!r}") from None
+    return d.get("text", "").strip()
+
+
 def transcribe_cloud(wav):
     token, account = cf_keys()
     if not (token and account):
         raise RuntimeError("Cloudflare keys missing (CLOUDFLARE_AI_TOKEN / CLOUDFLARE_ACCOUNT_ID)")
-    # MP3 at 48 kbps: ~5x smaller than WAV, same transcript in tests.
-    mp3 = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(wav), "-ac", "1",
-                          "-c:a", "libmp3lame", "-b:a", "48k", "-f", "mp3", "-"],
-                         capture_output=True, check=True, timeout=30).stdout
-    body = {"audio": base64.b64encode(mp3).decode(), "vad_filter": True}
+    body = {"audio": base64.b64encode(to_mp3(wav)).decode(), "vad_filter": True}
     lang = setting("lang", "en")
-    if lang != "auto":          # auto: Whisper detects it (for mixed Hindi and English)
+    if lang in ("en", "hi"):    # auto (and mixed, when it falls back here): Whisper detects the language
         body["language"] = lang
     if VOCAB.exists():
         body["initial_prompt"] = VOCAB.read_text().strip()[:800]
@@ -335,6 +367,13 @@ def transcribe(wav):
     """Returns (text, engine, seconds)."""
     t0 = time.monotonic()
     if not LOCALFLAG.exists():
+        if setting("lang", "en") == "mixed":
+            try:
+                return transcribe_elevenlabs(wav), "elevenlabs", time.monotonic() - t0
+            except Exception as e:
+                log(f"elevenlabs failed, using cloudflare: {e}")
+                notify("ElevenLabs failed, using Cloudflare Whisper")
+                t0 = time.monotonic()
         try:
             return transcribe_cloud(wav), "cloudflare", time.monotonic() - t0
         except Exception as e:
@@ -434,7 +473,8 @@ def main(argv):
     elif cmd == "lang":
         if len(argv) > 2 and argv[2] in LANGS:
             set_setting("lang", argv[2])
-        print("language:", setting("lang", "en"), "  (en = English only, auto = detect, e.g. mixed Hindi/English; hi = Hindi)")
+        print("language:", setting("lang", "en"), "  (en = English, Cloudflare Whisper, free; mixed = Hindi + English "
+              "as spoken, ElevenLabs Scribe, uses plan credits; auto = Whisper detects; hi = Hindi)")
     elif cmd == "bubble":
         run_bubble()
     elif cmd == "file" and len(argv) > 2:
