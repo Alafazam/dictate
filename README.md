@@ -23,7 +23,7 @@ suppression). A clip-on mic is the next fix.
 
 Handy's maintainer keeps it local-only on purpose, and running Handy plus a cloud hook would still burn the CPU
 on a local transcript nobody uses. Everything else Handy did here was already handled by GNOME (the shortcut),
-PipeWire (recording) and ydotool (pasting), so this replaces it with about 250 lines.
+PipeWire (recording) and ydotool (pasting), so this replaces it with a single Python file.
 
 ## How it works
 
@@ -91,6 +91,19 @@ switch कर रहा हूँ। Let us see how it does it." (Scribe v2 deci
 
 Names and jargon Whisper keeps misspelling: put them in `~/.config/dictate/vocab.txt` (sent as Whisper's
 `initial_prompt`).
+
+## Noisy mic? (optional)
+
+`extras/60-noise-suppressed-mic.conf` adds a PipeWire virtual mic with WebRTC noise suppression, a high-pass filter
+(cuts fan rumble) and auto gain. On my laptop it doubled speech-over-noise from ~10 dB to ~19 dB.
+
+```bash
+mkdir -p ~/.config/pipewire/pipewire.conf.d && cp extras/60-noise-suppressed-mic.conf ~/.config/pipewire/pipewire.conf.d/
+```
+
+```bash
+systemctl --user restart pipewire pipewire-pulse wireplumber && pactl set-default-source ns_mic
+```
 
 ## Privacy
 
